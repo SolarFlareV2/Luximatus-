@@ -11162,7 +11162,7 @@ function drainStrokeQueue(){
     for(; i<_strokeQ.length && stroke; i++){
       const smp = _strokeQ[i];
       if(smp.pointerId === activePointer) moveStroke(smp);
-      if(performance.now()-t0 > 4){ i++; break; }
+      if(performance.now()-t0 > 10){ i++; break; }
     }
     if(stroke){
       // Flush the buffer onto the layer and present it from this same frame callback.
