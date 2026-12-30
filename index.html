@@ -10,7 +10,7 @@
 <meta name="apple-mobile-web-app-title" content="Luximatus">
 
 <title>Luximatus - Animation Studio</title>
-<meta name="luximatus-build" content="storage-vault-1">
+<meta name="luximatus-build" content="perf-smooth-1">
 <style>
 /* ============================================================
    Luximatus - design system
@@ -2585,6 +2585,14 @@ const LuxStorage = (()=>{
   const LS_CHUNK_SIZE = 180000;
   const LS_RECORD_MAX = 3.6 * 1024 * 1024;
   const LS_BUNDLE_MAX = 4.2 * 1024 * 1024;
+  // Performance guardrails: multi-MB synchronous serialisation / localStorage writes / IDB
+  // structured clones on the main thread are what froze input on phones. Large snapshots are
+  // written by a dedicated storage worker and skip the redundant synchronous local mirror;
+  // small projects keep the exact previous write-ahead journal + mirror redundancy.
+  const JOURNAL_FULL_MAX = 200 * 1024;
+  const LARGE_PAYLOAD_BYTES = 180 * 1024;
+  const MIRROR_FULL_MAX = LARGE_PAYLOAD_BYTES;
+  const EMERGENCY_FULL_MAX = 260 * 1024;
 
   let mode = 'idb';                 // 'idb' | 'fallback' | 'local' | 'session'
   let fallbackReason = null;
@@ -3000,19 +3008,319 @@ const LuxStorage = (()=>{
     }catch(_){ return 0; }
   }
 
+  /* ---------------- storage worker (off-main-thread large IDB writes) ----------------
+     The worker is created lazily from an inline function so the single-file build stays
+     self-contained. It opens the same IndexedDB database, writes the verified project
+     bundle (projects + meta + recovery + optional checkpoint), computes the content
+     checksum and verifies the readback entirely off the main thread. */
+  function vaultWorkerMain(){
+    'use strict';
+    const DB_VERSION = 4;
+    const conns = new Map();
+    function fnv(str){
+      let h = 0x811c9dc5;
+      for(let i=0;i<str.length;i++){ h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+      return ('00000000' + (h>>>0).toString(16)).slice(-8);
+    }
+    function errInfo(e){ return { name: (e && e.name) || 'Error', message: String((e && e.message) || e) }; }
+    function ensureSchema(db, tx){
+      if(!db.objectStoreNames.contains('projects')) db.createObjectStore('projects',{keyPath:'id'});
+      if(!db.objectStoreNames.contains('meta')) db.createObjectStore('meta',{keyPath:'id'});
+      if(!db.objectStoreNames.contains('media')) db.createObjectStore('media',{keyPath:'id'});
+      if(!db.objectStoreNames.contains('recovery')) db.createObjectStore('recovery',{keyPath:'id'});
+      if(!db.objectStoreNames.contains('checkpoints')){
+        const cp = db.createObjectStore('checkpoints',{keyPath:'id'});
+        cp.createIndex('byProject','projectId',{unique:false});
+        cp.createIndex('byCreatedAt','createdAt',{unique:false});
+      }else{
+        let cp = null;
+        try{ cp = tx ? tx.objectStore('checkpoints') : null; }catch(_){}
+        if(cp){
+          if(!cp.indexNames.contains('byProject')) cp.createIndex('byProject','projectId',{unique:false});
+          if(!cp.indexNames.contains('byCreatedAt')) cp.createIndex('byCreatedAt','createdAt',{unique:false});
+        }
+      }
+    }
+    function openDb(name, version){
+      const key = name + '|' + (version || '');
+      if(conns.has(key)) return conns.get(key);
+      const p = new Promise((resolve, reject)=>{
+        let req = null;
+        const attempt = (v)=>{
+          try{ req = v ? indexedDB.open(name, v) : indexedDB.open(name); }
+          catch(e){ reject(e); return; }
+          req.onupgradeneeded = ()=>ensureSchema(req.result, req.transaction);
+          req.onsuccess = ()=>{
+            const db = req.result;
+            db.onversionchange = ()=>{ try{ db.close(); }catch(_){} conns.delete(key); };
+            db.onclose = ()=>{ conns.delete(key); };
+            resolve(db);
+          };
+          req.onerror = ()=>{
+            const e = req.error;
+            if(v && e && e.name === 'VersionError'){ attempt(null); return; }
+            reject(e || new Error('IndexedDB open failed'));
+          };
+        };
+        attempt(version);
+      });
+      conns.set(key, p);
+      p.catch(()=>conns.delete(key));
+      return p;
+    }
+    function idbGet(db, store, key){
+      return new Promise((res, rej)=>{
+        try{
+          const tx = db.transaction(store);
+          const r = tx.objectStore(store).get(key);
+          r.onsuccess = ()=>res(r.result);
+          r.onerror = ()=>rej(r.error || new Error('Read failed'));
+          tx.onabort = ()=>rej(tx.error || new Error('Read aborted'));
+        }catch(e){ rej(e); }
+      });
+    }
+    function txPutBundle(db, data, meta, recovery, checkpoint){
+      return new Promise((resolve, reject)=>{
+        const stores = ['projects','meta'];
+        if(recovery) stores.push('recovery');
+        const hasCp = db.objectStoreNames.contains('checkpoints');
+        if(checkpoint && hasCp) stores.push('checkpoints');
+        let tx;
+        try{ tx = db.transaction(stores, 'readwrite'); }catch(e){ reject(e); return; }
+        try{
+          tx.objectStore('projects').put(data);
+          tx.objectStore('meta').put(meta);
+          if(recovery){
+            const pid = (data && data.id) || recovery.projectId || recovery.id;
+            const rk = pid ? ('proj:' + pid) : (recovery.id || 'active');
+            tx.objectStore('recovery').put(Object.assign({}, recovery, { id: rk, projectId: pid || recovery.projectId }));
+          }
+          if(checkpoint && hasCp) tx.objectStore('checkpoints').put(checkpoint);
+        }catch(e){ try{ tx.abort(); }catch(_){} reject(e); return; }
+        tx.oncomplete = ()=>resolve(true);
+        tx.onerror = ()=>reject(tx.error || new Error('Project transaction failed'));
+        tx.onabort = ()=>reject(tx.error || new Error('Project transaction aborted'));
+      });
+    }
+    async function saveBundle(msg){
+      const db = await openDb(msg.dbName, msg.dbVersion);
+      const data = msg.data;
+      const meta = Object.assign({}, msg.meta);
+      const recovery = msg.recovery || null;
+      const checkpoint = msg.checkpoint || null;
+      const checksum = fnv(JSON.stringify(data));
+      meta._vault = Object.assign({}, meta._vault || {}, { checksum });
+      await txPutBundle(db, data, meta, recovery, checkpoint);
+      const id = data.id;
+      const rp = await idbGet(db, 'projects', id);
+      const rm = await idbGet(db, 'meta', id);
+      if(!rp || rp.id !== id) throw new Error('Readback verification failed: project missing');
+      if(data.updatedAt && rp.updatedAt !== data.updatedAt) throw new Error('Readback verification failed: project timestamp mismatch');
+      if(!rm || rm.id !== id) throw new Error('Readback verification failed: meta missing');
+      if(meta.updatedAt && rm.updatedAt !== meta.updatedAt) throw new Error('Readback verification failed: meta timestamp mismatch');
+      const wantHash = meta.integrity && meta.integrity.hash;
+      if(wantHash && (!rm.integrity || rm.integrity.hash !== wantHash)) throw new Error('Readback verification failed: integrity mismatch');
+      if(rm._vault && rm._vault.checksum && fnv(JSON.stringify(rp)) !== rm._vault.checksum) throw new Error('Readback verification failed: content checksum mismatch');
+      if(recovery){
+        const rr = await idbGet(db, 'recovery', 'proj:' + id);
+        if(!rr || !rr.snapshot) throw new Error('Readback verification failed: recovery missing');
+        if(recovery.savedAt && rr.savedAt !== recovery.savedAt) throw new Error('Readback verification failed: recovery timestamp mismatch');
+      }
+      return { checksum };
+    }
+    async function pruneCheckpoints(msg){
+      const db = await openDb(msg.dbName, msg.dbVersion);
+      if(!db.objectStoreNames.contains('checkpoints')) return { deleted: 0 };
+      const recs = await new Promise((res, rej)=>{
+        let tx;
+        try{ tx = db.transaction('checkpoints'); }catch(e){ rej(e); return; }
+        const os = tx.objectStore('checkpoints');
+        const useIdx = os.indexNames.contains('byProject') && msg.projectId;
+        const src = useIdx ? os.index('byProject') : os;
+        const range = useIdx ? IDBKeyRange.only(msg.projectId) : null;
+        let r;
+        try{ r = range ? src.openCursor(range) : src.openCursor(); }catch(e){ rej(e); return; }
+        const out = [];
+        r.onsuccess = ()=>{
+          const cur = r.result;
+          if(!cur){ res(out); return; }
+          const v = cur.value || {};
+          out.push({ id: v.id, projectId: v.projectId, createdAt: v.createdAt, pinned: !!v.pinned });
+          cur.continue();
+        };
+        r.onerror = ()=>rej(r.error || new Error('Checkpoint scan failed'));
+        tx.onabort = ()=>rej(tx.error || new Error('Checkpoint scan aborted'));
+      });
+      const maxRecent = Math.max(1, Number(msg.maxRecent) || 4);
+      const maxSpaced = Math.max(0, Number(msg.maxSpaced) || 6);
+      const unpinned = recs.filter(r=>!r.pinned).sort((a,b)=>(b.createdAt||0)-(a.createdAt||0));
+      let delIds = [];
+      if(unpinned.length > maxRecent){
+        const recent = unpinned.slice(0, maxRecent);
+        const older = unpinned.slice(maxRecent);
+        const kept = []; let lastBucket = null;
+        for(const rec of older){
+          const bucket = Math.floor((rec.createdAt||0) / (15*60*1000));
+          if(kept.length < maxSpaced && bucket !== lastBucket){ kept.push(rec); lastBucket = bucket; }
+        }
+        const keepIds = new Set([...recent, ...kept].map(r=>r.id));
+        delIds = unpinned.filter(r=>!keepIds.has(r.id)).map(r=>r.id);
+      }
+      for(const id of delIds){
+        await new Promise((res, rej)=>{
+          let tx;
+          try{ tx = db.transaction('checkpoints','readwrite'); tx.objectStore('checkpoints').delete(id); }catch(e){ rej(e); return; }
+          tx.oncomplete = ()=>res(true);
+          tx.onerror = ()=>rej(tx.error || new Error('Checkpoint delete failed'));
+          tx.onabort = ()=>rej(tx.error || new Error('Checkpoint delete aborted'));
+        });
+      }
+      return { deleted: delIds.length };
+    }
+    async function putRecords(msg){
+      const db = await openDb(msg.dbName, msg.dbVersion);
+      await new Promise((resolve, reject)=>{
+        let tx;
+        try{ tx = db.transaction(msg.store, 'readwrite'); }catch(e){ reject(e); return; }
+        try{
+          const os = tx.objectStore(msg.store);
+          for(const v of msg.vals) os.put(v);
+        }catch(e){ try{ tx.abort(); }catch(_){} reject(e); return; }
+        tx.oncomplete = ()=>resolve(true);
+        tx.onerror = ()=>reject(tx.error || new Error('Write failed'));
+        tx.onabort = ()=>reject(tx.error || new Error('Write aborted'));
+      });
+      return {};
+    }
+    self.onmessage = async ev=>{
+      const msg = ev.data || {};
+      try{
+        let out = {};
+        if(msg.op === 'saveBundle') out = await saveBundle(msg);
+        else if(msg.op === 'putMany') out = await putRecords(msg);
+        else if(msg.op === 'pruneCheckpoints') out = await pruneCheckpoints(msg);
+        else throw new Error('Unknown storage worker operation');
+        self.postMessage(Object.assign({ id: msg.id, ok: true }, out));
+      }catch(e){
+        self.postMessage({ id: msg.id, ok: false, error: errInfo(e) });
+      }
+    };
+  }
+  let vaultWorker = null, vaultWorkerBroken = false, vaultWorkerSeq = 0;
+  const vaultWorkerPending = new Map();
+  function dataPayloadBytes(data){
+    try{
+      let n = 0;
+      const walkLayer = l=>{
+        if(!l || !Array.isArray(l.frames)) return;
+        for(const f of l.frames){ if(typeof f === 'string') n += f.length; }
+        if(Array.isArray(l.vectorFrames)) for(const vf of l.vectorFrames){ if(vf && typeof vf.base === 'string') n += vf.base.length; }
+      };
+      for(const l of data.layers || []) walkLayer(l);
+      for(const s of data.symbols || []) for(const l of s.layers || []) walkLayer(l);
+      if(typeof data.thumb === 'string') n += data.thumb.length;
+      return n;
+    }catch(_){ return 0; }
+  }
+  function projectPayloadBytes(project){
+    try{
+      let n = 0;
+      const walkCanvas = c=>{
+        if(!c) return;
+        if(typeof c.__url === 'string') n += c.__url.length;
+        const b = c.__vectorState && c.__vectorState.base;
+        if(b && typeof b.__url === 'string') n += b.__url.length;
+      };
+      for(const l of project.layers || []) for(const c of l.frames || []) walkCanvas(c);
+      for(const s of project.symbols || []) for(const l of s.layers || []) for(const c of l.frames || []) walkCanvas(c);
+      if(typeof project.thumb === 'string') n += project.thumb.length;
+      return n;
+    }catch(_){ return 0; }
+  }
+  function recordPayloadBytes(store, val){
+    if(!val || typeof val !== 'object') return 0;
+    if(store === 'recovery') return dataPayloadBytes(val.snapshot || {});
+    if(store === 'projects') return dataPayloadBytes(val);
+    if(store === 'checkpoints') return dataPayloadBytes(val.snapshot || {});
+    return 0;
+  }
+  function canUseVaultWorker(){
+    if(vaultWorkerBroken) return false;
+    try{
+      return typeof Worker === 'function' && typeof Blob === 'function' && typeof URL !== 'undefined' &&
+        typeof URL.createObjectURL === 'function' && typeof URL.revokeObjectURL === 'function';
+    }catch(_){ return false; }
+  }
+  function getVaultWorker(){
+    if(vaultWorker) return vaultWorker;
+    if(!canUseVaultWorker()) throw new Error('Storage worker unavailable');
+    const src = '(' + vaultWorkerMain.toString() + ')()';
+    const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+    let w;
+    try{ w = new Worker(url); }
+    finally{ try{ URL.revokeObjectURL(url); }catch(_){} }
+    w.onmessage = ev=>{
+      const m = ev.data || {};
+      const p = vaultWorkerPending.get(m.id);
+      if(!p) return;
+      vaultWorkerPending.delete(m.id); clearTimeout(p.timer);
+      if(m.ok) p.resolve(m);
+      else{
+        const e = new Error((m.error && m.error.message) || 'Storage worker failed');
+        if(m.error && m.error.name){ try{ e.name = m.error.name; }catch(_){} }
+        e.fromWorker = true;
+        p.reject(e);
+      }
+    };
+    w.onerror = ()=>{
+      vaultWorkerBroken = true;
+      try{ w.terminate(); }catch(_){}
+      if(vaultWorker === w) vaultWorker = null;
+      for(const [, p] of vaultWorkerPending){ clearTimeout(p.timer); const e = new Error('Storage worker crashed'); e.workerUnavailable = true; p.reject(e); }
+      vaultWorkerPending.clear();
+    };
+    vaultWorker = w;
+    return w;
+  }
+  function workerStorageCall(op, payload){
+    return new Promise((resolve, reject)=>{
+      let w;
+      try{ w = getVaultWorker(); }
+      catch(e){ e.workerUnavailable = true; reject(e); return; }
+      const id = ++vaultWorkerSeq;
+      const timer = setTimeout(()=>{
+        vaultWorkerPending.delete(id);
+        const e = new Error('Storage worker timed out'); e.workerUnavailable = true; reject(e);
+      }, 20000);
+      vaultWorkerPending.set(id, { resolve, reject, timer });
+      try{ w.postMessage(Object.assign({ id, op }, payload)); }
+      catch(e){
+        clearTimeout(timer); vaultWorkerPending.delete(id);
+        e.workerUnavailable = true; reject(e);
+      }
+    });
+  }
+  function workerDbInfo(){
+    let db = null; try{ db = getDb(); }catch(_){}
+    return { dbName: mode === 'fallback' ? FALLBACK_DB_NAME : DB_NAME, dbVersion: (db && db.version) || DB_VERSION };
+  }
+
   /* ---------------- vault journal (write-ahead) ---------------- */
   function journalKey(projectId){ return LS_JOURNAL_PREFIX + projectId; }
   function writeVaultJournal(entry){
     if(!caps.localStorage || !entry || !entry.projectId) return false;
     const key=journalKey(entry.projectId);
-    const base={v:1, projectId:entry.projectId, meta:entry.meta||null, savedAt:entry.savedAt||now(), partial:false};
-    let full=null;
-    if(entry.recovery && entry.recovery.snapshot){
-      full=Object.assign({},base,{recovery:entry.recovery,integrity:entry.recovery.integrity||entry.meta?.integrity||null});
-    }
+    // Only embed the full recovery snapshot for small projects. A multi-MB synchronous
+    // stringify + localStorage.setItem here blocked the main thread on every autosave;
+    // large projects get a tiny metadata marker instead (IndexedDB holds the snapshot).
+    const recovery=entry.recovery && entry.recovery.snapshot ? entry.recovery : null;
+    const payloadBytes=recovery ? dataPayloadBytes(recovery.snapshot) : 0;
+    const allowFull=!!recovery && payloadBytes <= JOURNAL_FULL_MAX;
+    const metaBase=entry.meta ? (allowFull ? entry.meta : Object.assign({}, entry.meta, { thumb:null })) : null;
+    const base={v:1, projectId:entry.projectId, meta:metaBase, savedAt:entry.savedAt||now(), partial:!allowFull};
     const attempts=[];
-    if(full) attempts.push(full);
-    attempts.push(Object.assign({},base,{partial:true}));
+    if(allowFull) attempts.push(Object.assign({},base,{recovery, integrity:recovery.integrity||entry.meta?.integrity||null}));
+    attempts.push(base);
     for(const payload of attempts){
       let txt;
       try{ txt=JSON.stringify(payload); }catch(_){ continue; }
@@ -3157,10 +3465,16 @@ const LuxStorage = (()=>{
       probeCaps();
       if(caps.opaque || !caps.idb){
         setCoreDb(null);
-        if(caps.localStorage){
-          mode='local'; fallbackReason = caps.opaque ? 'opaque-origin-local-mirror' : 'idb-unavailable';
+        if(caps.opaque){
+          // Opaque origins (content://, sandboxed previews, data:/blob:) get no
+          // reliable storage: localStorage there is ephemeral and capped at a few
+          // MB, so a large project fails with QuotaExceededError mid-save. Treat
+          // the session as memory-only from the start and protect it with backups.
+          mode='session'; fallbackReason='opaque-origin';
+        }else if(caps.localStorage){
+          mode='local'; fallbackReason='idb-unavailable';
         }else{
-          mode='session'; fallbackReason = caps.opaque ? 'opaque-origin' : 'no-storage';
+          mode='session'; fallbackReason='no-storage';
         }
         syncCoreMode();
         opened = true;
@@ -3279,8 +3593,15 @@ const LuxStorage = (()=>{
   async function put(store,val){
     normalizeStore(store);
     if(hasIdbBackend()){
+      const large=recordPayloadBytes(store,val) > LARGE_PAYLOAD_BYTES;
+      if(large && canUseVaultWorker()){
+        try{
+          await workerStorageCall('putMany', Object.assign({ store, vals:[val] }, workerDbInfo()));
+          return true;
+        }catch(e){ if(!e.workerUnavailable) throw storageError(e); }
+      }
       await idbPut(getDb(),store,val);
-      await mirrorPut(store,val,false);
+      if(!large) await mirrorPut(store,val,false);
       return true;
     }
     if(mode==='local'){
@@ -3295,6 +3616,13 @@ const LuxStorage = (()=>{
     if(!vals || !vals.length) return true;
     normalizeStore(store);
     if(hasIdbBackend()){
+      const large=vals.some(v=>recordPayloadBytes(store,v) > LARGE_PAYLOAD_BYTES);
+      if(large && canUseVaultWorker()){
+        try{
+          await workerStorageCall('putMany', Object.assign({ store, vals }, workerDbInfo()));
+          return true;
+        }catch(e){ if(!e.workerUnavailable) throw storageError(e); }
+      }
       await new Promise((res,rej)=>{
         let db; try{ db=getDb(); }catch(e){ rej(e); return; }
         try{
@@ -3306,7 +3634,7 @@ const LuxStorage = (()=>{
           catch(e){ try{tx.abort();}catch(_){} rej(storageError(e)); }
         }catch(e){ rej(storageError(e)); }
       });
-      await mirrorPutMany(store,vals,false);
+      if(!large) await mirrorPutMany(store,vals,false);
       return true;
     }
     if(mode==='local'){
@@ -3538,23 +3866,51 @@ const LuxStorage = (()=>{
     if(!isDurable()) throw storageError(new Error('No durable storage backend is available'),'No durable storage backend');
     const projectId=data.id;
     const startedAt=now();
-    const checksum=vaultChecksum(data);
+    // Large projects (multi-MB frame data) are routed off the main thread for checksumming,
+    // IndexedDB cloning and readback verification; small projects keep the synchronous path.
+    const payloadBytes=dataPayloadBytes(data);
+    const large=payloadBytes > LARGE_PAYLOAD_BYTES;
+    let checksum=large ? null : vaultChecksum(data);
     const metaOut=Object.assign({},meta,{
       id:projectId,
       _vault:Object.assign({},(meta && meta._vault)||{},{checksum, savedAt:startedAt})
     });
     let recoveryOut=recovery ? Object.assign({},recovery,{id:'proj:'+projectId, projectId}) : null;
     const checkpointOut=checkpoint || null;
-    // 1. Write-ahead journal BEFORE any durable commit.
-    writeVaultJournal({projectId, meta:metaOut, recovery:recoveryOut, savedAt:startedAt});
+    // 1. Write-ahead journal BEFORE any durable commit. For large snapshots this is a tiny
+    //    metadata marker (writeVaultJournal caps the embedded snapshot by size).
+    writeVaultJournal({projectId, meta:metaOut, recovery:large?null:recoveryOut, savedAt:startedAt});
     const backends=[];
     let idbError=null;
     // 2. Primary IndexedDB (or fallback DB) when available.
     if(hasIdbBackend()){
       try{
-        await saveBundleToDb(getDb(), data, metaOut, recoveryOut, checkpointOut);
-        await verifyDbBundle(getDb(), data, metaOut, recoveryOut);
-        backends.push(mode==='fallback'?'indexeddb-fallback':'indexeddb');
+        if(large && canUseVaultWorker()){
+          let workerResult=null;
+          try{
+            workerResult=await workerStorageCall('saveBundle', Object.assign({
+              data, meta:metaOut, recovery:recoveryOut, checkpoint:checkpointOut
+            }, workerDbInfo()));
+          }catch(e){
+            if(!e.workerUnavailable) throw e;
+          }
+          if(workerResult){
+            if(workerResult.checksum){
+              checksum=workerResult.checksum;
+              metaOut._vault.checksum=checksum;
+            }
+            backends.push(mode==='fallback'?'indexeddb-fallback':'indexeddb');
+          }else{
+            await saveBundleToDb(getDb(), data, metaOut, recoveryOut, checkpointOut);
+            await verifyDbBundle(getDb(), data, metaOut, recoveryOut);
+            backends.push(mode==='fallback'?'indexeddb-fallback':'indexeddb');
+          }
+        }else{
+          if(large && checksum===null) checksum=vaultChecksum(data);
+          await saveBundleToDb(getDb(), data, metaOut, recoveryOut, checkpointOut);
+          await verifyDbBundle(getDb(), data, metaOut, recoveryOut);
+          backends.push(mode==='fallback'?'indexeddb-fallback':'indexeddb');
+        }
       }catch(e){
         idbError=e;
         health.lastSaveError={name:e?.name||'Error', message:String(e?.message||e), at:now()};
@@ -3563,6 +3919,9 @@ const LuxStorage = (()=>{
       }
     }
     // 3. Secondary localStorage mirror (required in local mode, best effort otherwise).
+    //    Large snapshots skip the synchronous chunked mirror: rewriting + re-reading a
+    //    multi-MB JSON mirror on every autosave was a primary source of input jank. The
+    //    verified IndexedDB project + recovery snapshot remain the durable backends.
     let mirrored=false;
     if(mode==='local'){
       try{
@@ -3572,7 +3931,7 @@ const LuxStorage = (()=>{
         throw storageError(e);
       }
       if(mirrored) backends.push('local-mirror');
-    }else if(caps.localStorage){
+    }else if(caps.localStorage && !large){
       try{
         mirrored=await mirrorBundle(data, metaOut, recoveryOut, checkpointOut, false);
         if(mirrored) backends.push('local-mirror');
@@ -3867,6 +4226,7 @@ const LuxStorage = (()=>{
     get, put, putMany, del, all, clearStore,
     scanIndexMeta, findFirstValidByIndex, queryIndex,
     saveProjectBundle,
+    projectPayloadBytes, dataPayloadBytes,
     clearVaultJournal, clearAllJournals,
     supportsFileVault, saveVaultFile, openVaultFile, resaveVaultFile, hasFileHandle,
     repo:{
@@ -5077,6 +5437,20 @@ function selectCheckpointsToDelete(records, maxRecent, maxSpaced){
   const keepIds = new Set([...recent, ...keptOlder].map(r=>r.id));
   return unpinned.filter(r=>!keepIds.has(r.id)).map(r=>r.id);
 }
+const __checkpointPruneAt=new Map();
+function scheduleCheckpointPrune(projectId){
+  if(!projectId) return;
+  const last=__checkpointPruneAt.get(projectId)||0;
+  if(Date.now()-last < 15000) return;
+  __checkpointPruneAt.set(projectId, Date.now());
+  let tries=0;
+  const run=()=>{
+    if((stroke || App.interacting || App.playing || App.exporting) && tries<5){ tries++; setTimeout(run, 900); return; }
+    pruneProjectCheckpoints(projectId).catch(()=>{});
+  };
+  const ric=window.requestIdleCallback;
+  if(ric) ric(run,{timeout:4000}); else setTimeout(run, 1500);
+}
 async function pruneProjectCheckpoints(projectId){
   if(!projectId || !storageHasStore('checkpoints')) return 0;
   let maxRecent = PRESERVATION_POLICY.maxRecentCheckpoints;
@@ -5088,6 +5462,14 @@ async function pruneProjectCheckpoints(projectId){
       maxSpaced = PRESERVATION_POLICY.lowQuotaSpacedCheckpoints;
     }
   }catch(_){}
+  // Prefer the storage worker: scanning checkpoint records clones full multi-MB
+  // snapshots, which is fine off the main thread but a 70-100ms stall on it.
+  if(canUseVaultWorker()){
+    try{
+      const r=await workerStorageCall('pruneCheckpoints', Object.assign({ projectId, maxRecent, maxSpaced }, workerDbInfo()));
+      if(r && Number.isFinite(r.deleted)) return r.deleted;
+    }catch(e){ if(!e.workerUnavailable) throw e; }
+  }
   // Use cursor projection so full base64 snapshots are NEVER loaded into RAM together.
   const metaRecs = await dbScanIndexMeta('checkpoints', 'byProject', projectId, (r)=>({
     id: r.id, projectId: r.projectId, createdAt: r.createdAt, pinned: !!r.pinned
@@ -5152,7 +5534,7 @@ async function createManualCheckpoint(reason='manual', pinned=false){
   __editsSinceCheckpoint = 0;
   __lastCheckpointAt = rec.createdAt;
   __lastCheckpointProjectId = project.id;
-  pruneProjectCheckpoints(project.id).catch(()=>{});
+  scheduleCheckpointPrune(project.id);
   updateStorageChip().catch(()=>{});
   return rec;
 }
@@ -5192,6 +5574,16 @@ const EMERGENCY_JOURNAL_MAX_CHARS=4.2*1024*1024;
 function writeEmergencyJournal(project){
   try{
     if(!project || !project.layers) return false;
+    // Never block pagehide/visibilitychange with a multi-MB synchronous serialize + setItem.
+    // Small projects keep the full crash journal; large projects write a tiny marker so a
+    // stale full journal from an earlier state cannot resurrect old work.
+    const bytes=(typeof LuxStorage.projectPayloadBytes==='function') ? LuxStorage.projectPayloadBytes(project) : 0;
+    if(bytes > EMERGENCY_FULL_MAX){
+      try{
+        safeLocalStorage.setItem(EMERGENCY_JOURNAL_KEY, JSON.stringify({version:1,projectId:project.id,name:project.name,savedAt:Date.now(),skipped:true,bytes}));
+      }catch(_){}
+      return false;
+    }
     const data=serializeProject(project,false);
     const integrity=computeSnapshotIntegrity(data);
     const payload={version:1,projectId:project.id,name:project.name,savedAt:Date.now(),integrity,snapshot:data};
@@ -5311,6 +5703,20 @@ async function warmFrameUrls(project){
   const workers=LOW_MEMORY_DEVICE?1:2;
   await Promise.all(Array.from({length:Math.min(workers,jobs.length)},worker));
 }
+function hasStaleFrameUrls(project){
+  const stale=c=>!!(c && c.toBlob && (!c.__url || c.__urlRev!==(c.__rev||0)));
+  const checkLayer=l=>{
+    for(const c of l.frames||[]){
+      if(stale(c)) return true;
+      const b=c && c.__vectorState && c.__vectorState.base;
+      if(stale(b)) return true;
+    }
+    return false;
+  };
+  for(const l of project.layers||[]){ if(checkLayer(l)) return true; }
+  for(const sym of project.symbols||[]) for(const l of sym.layers||[]){ if(checkLayer(l)) return true; }
+  return false;
+}
 
 function setSaveState(state){
   const dot=$('#saveDot'); if(!dot) return;
@@ -5336,7 +5742,10 @@ async function saveRecoverySnapshot(options={}){
   const project=App.p, projectId=project.id, state=projectSaveState(projectId);
   const revision=nextProjectSaveRevision(projectId);
   try{
-    if(!urgent){ try{ await warmFrameUrls(project); }catch(e){} }
+    if(!urgent){
+      try{ await warmFrameUrls(project); }catch(e){}
+      if(typeof hasStaleFrameUrls==='function' && hasStaleFrameUrls(project)){ try{ await warmFrameUrls(project); }catch(e){} }
+    }
     const encodeStats={ reused:0, encodedSync:0, staleFallback:0, failed:0, totalNonNull:0, serializedNonNull:0 };
     const data=makePersistenceSnapshot(project, encodeStats);
     const integrity=computeSnapshotIntegrity(data, encodeStats);
@@ -5382,7 +5791,23 @@ async function saveProject(options={}){
   scheduleSave.since=0;
   const state=projectSaveState(projectId);
   const revision=nextProjectSaveRevision(projectId);
-  if(!urgent){ try{ await warmFrameUrls(project); }catch(e){ console.warn('frame pre-encode skipped',e); } }
+  if(!urgent){
+    try{ await warmFrameUrls(project); }catch(e){ console.warn('frame pre-encode skipped',e); }
+    // A frame canvas touched while the async encode was in flight can miss its cached
+    // URL; retry once off the main thread instead of falling into a synchronous
+    // 1920x1080 toDataURL inside serializeLayer.
+    if(typeof hasStaleFrameUrls==='function' && hasStaleFrameUrls(project)){
+      try{ await warmFrameUrls(project); }catch(e){ console.warn('frame pre-encode retry skipped',e); }
+    }
+    // If a gesture began while frames were encoding, let it finish before taking the
+    // snapshot + handing the bundle to the storage worker: overlapping the autosave
+    // with an active pinch/stroke was what stacked into 100ms+ tasks.
+    let defer=0;
+    while((stroke || App.interacting || App.playing) && defer<12 && App.p===project){
+      await new Promise(r=>setTimeout(r,80));
+      defer++;
+    }
+  }
   let data;
   const encodeStats={ reused:0, encodedSync:0, staleFallback:0, failed:0, totalNonNull:0, serializedNonNull:0 };
   try{ data=makePersistenceSnapshot(project,encodeStats); }
@@ -5439,7 +5864,7 @@ async function saveProject(options={}){
     clearProjectJournal(projectId);
     if(checkpoint){
       __editsSinceCheckpoint=0; __lastCheckpointAt=checkpoint.createdAt;
-      __lastCheckpointProjectId=projectId; pruneProjectCheckpoints(projectId).catch(()=>{});
+      __lastCheckpointProjectId=projectId; scheduleCheckpointPrune(projectId);
     }
     if(App.p?.id===projectId && revision===state.revision) setSaveState('saved');
     updateStorageChip().catch(()=>{});
@@ -8270,6 +8695,8 @@ function renderStageInner(){
   const wrap=App._stageWrap||(App._stageWrap=$('#stageWrap'));
   if(!cv||!wrap) return;
   const rect=getStageRect();
+  const scrubbing=isScrubPreviewActive();
+  const interactive=!!(App.interacting || stroke || scrubbing);
   const dpr=Math.min(window.devicePixelRatio||1, 2);
   const W=Math.max(1,Math.round(rect.width*dpr)), H=Math.max(1,Math.round(rect.height*dpr));
   // Assigning width/height wipes the bitmap. Remember it, so a failed composite below
@@ -8293,6 +8720,7 @@ function renderStageInner(){
   if(App.__stageProjectKey!==stageProjectKey){
     App.__stageProjectKey=stageProjectKey;
     App.__lastGoodStageComposite=null;
+    App.__stageDrawn=null;
     ctx.clearRect(0,0,rect.width,rect.height);
   }
   const info=getViewInfo(rect);
@@ -8301,20 +8729,42 @@ function renderStageInner(){
   // Adaptive composite resolution: while the user is drawing / panning / zooming
   // (or playing) we composite fewer pixels and let the GPU upscale the artboard.
   // A full-quality pass runs once the interaction settles.
-  const scrubbing=isScrubPreviewActive();
-  const interactive=!!(App.interacting || stroke || scrubbing);
   // Composite at native artboard resolution whenever the pixel budget allows,
   // and let the stage blit with nearest-neighbor sampling. Building the
   // composite at info.scale*dpr resampled every layer (bilinear at high DPI or
   // while zoomed out), which softened hard brush strokes before they reached
   // the screen.
   let cScale=1;
+  // Budget the composite against what the stage can actually display: a 1920x1080
+  // artboard shown at ~780x440 physical pixels does not need a 2.07 MP recomposite on
+  // every pointermove. Compositing at ~1.5x the displayed pixel count keeps strokes
+  // sharp (and still reaches native artboard resolution as the user zooms in) while
+  // cutting per-frame canvas work by 2-4x on phones. Interaction gets a tighter budget
+  // and a full pass runs once the gesture settles.
+  const artDisplayPx = Math.max(1, (p.width*info.scale*dpr)*(p.height*info.scale*dpr));
+  const budgetFor = (factor, cap)=>Math.min(cap, Math.max(artDisplayPx*factor, 160000));
   const pxBudget = LOW_MEMORY_DEVICE
-    ? (interactive ? 2.2e6 : (App.playing ? 2.6e6 : 4e6))
-    : (interactive ? 4.5e6 : (App.playing ? 5e6 : 8.5e6));
+    ? (interactive ? budgetFor(1.0, 1.2e6) : (App.playing ? budgetFor(1.15, 2.2e6) : budgetFor(1.35, 3.0e6)))
+    : (interactive ? budgetFor(1.05, 1.8e6) : (App.playing ? budgetFor(1.2, 3.5e6) : budgetFor(1.35, 6.0e6)));
   if(App.playing) cScale*=(App.playScale??1);
   const artPx = p.width*p.height;
-  if(artPx*cScale*cScale > pxBudget) cScale=Math.max(.12, Math.sqrt(pxBudget/artPx));
+  if(artPx*cScale*cScale > pxBudget){
+    const raw=Math.sqrt(pxBudget/artPx);
+    // Quantize to a stable ladder so consecutive pinch/wheel steps keep the same
+    // composite size and reuse the cached composite instead of rebuilding it per move.
+    // Cap the composite at 75% of the artboard: full 2.07 MP recomposites still
+    // exceeded a 100 ms task budget on a 6x-throttled phone when deeply zoomed.
+    const ladder=[.2,.25,.3,.375,.45,.5,.6];
+    let q=ladder[0];
+    for(const v of ladder){ if(v<=raw+1e-6) q=v; }
+    q=Math.max(.12, q);
+    // Freeze the composite resolution for the whole gesture (pan/zoom/draw): a pinch
+    // previews with the already-cached composite and the settle pass re-renders once at
+    // the current idle resolution. Rebuilding at every ladder step made zoom stutter.
+    const prev=App.__lastCompositeScale||0;
+    cScale = (interactive && prev) ? prev : q;
+  }
+  App.__lastCompositeScale=cScale;
   App.__composeMissingTake=false;
   // While a stroke is live, make the layer canvas current and turn the area the brush
   // touched since the last frame into a composite-space rectangle. Only that rectangle is
@@ -8372,17 +8822,41 @@ function renderStageInner(){
   // Clear in screen space, before the view rotation is applied.
   // (Clearing inside the rotated transform only wiped a rotated rectangle and left
   // stale pixels around the artboard, which looked like warping/ghosting.)
+  const rotDeg=App.view.rot||0;
+  // Only clear what the previous frame painted (plus the new artboard box): clearing
+  // the full 780x1128 stage buffer on every zoom frame cost several ms per frame.
   if(clipBox){
     ctx.save(); ctx.beginPath(); ctx.rect(clipBox.x,clipBox.y,clipBox.w,clipBox.h); ctx.clip();
     ctx.clearRect(clipBox.x,clipBox.y,clipBox.w,clipBox.h);
+  } else if(!rotDeg && App.__stageDrawn && !bufferReset){
+    const pb=App.__stageDrawn, nb={x:info.ox-2,y:info.oy-2,w:dw+4,h:dh+4};
+    const x0=clamp(Math.floor(Math.min(pb.x,nb.x)),0,rect.width), y0=clamp(Math.floor(Math.min(pb.y,nb.y)),0,rect.height);
+    const x1=clamp(Math.ceil(Math.max(pb.x+pb.w,nb.x+nb.w)),0,rect.width), y1=clamp(Math.ceil(Math.max(pb.y+pb.h,nb.y+nb.h)),0,rect.height);
+    if(x1>x0 && y1>y0) ctx.clearRect(x0,y0,x1-x0,y1-y0);
   } else ctx.clearRect(0,0,rect.width,rect.height);
+  if(!rotDeg) App.__stageDrawn={x:info.ox-2,y:info.oy-2,w:dw+4,h:dh+4}; else App.__stageDrawn=null;
   ctx.save();
   applyViewportTransform(ctx,info);
   // Nearest-neighbor keeps hard round brush edges as sharp pixel steps at any
   // zoom / DPR instead of bilinear blur.
   ctx.imageSmoothingEnabled=false;
   ctx.imageSmoothingQuality='low';
-  ctx.drawImage(comp, info.ox, info.oy, dw, dh);
+  // When zoomed/panned in, only the visible part of the artboard needs to be blitted.
+  // Drawing a 2-3x oversized destination rectangle (clipped by the canvas afterwards)
+  // was the main cost of pinch-zoom frames on phones.
+  if(!rotDeg){
+    const vx0=0, vy0=0, vx1=rect.width, vy1=rect.height;
+    const ax0=Math.max(vx0, info.ox), ay0=Math.max(vy0, info.oy);
+    const ax1=Math.min(vx1, info.ox+dw), ay1=Math.min(vy1, info.oy+dh);
+    if(ax1>ax0+0.01 && ay1>ay0+0.01 && (ax0>info.ox+0.01 || ay0>info.oy+0.01 || ax1<info.ox+dw-0.01 || ay1<info.oy+dh-0.01)){
+      const kx=comp.width/dw, ky=comp.height/dh;
+      ctx.drawImage(comp, (ax0-info.ox)*kx, (ay0-info.oy)*ky, (ax1-ax0)*kx, (ay1-ay0)*ky, ax0, ay0, ax1-ax0, ay1-ay0);
+    } else {
+      ctx.drawImage(comp, info.ox, info.oy, dw, dh);
+    }
+  } else {
+    ctx.drawImage(comp, info.ox, info.oy, dw, dh);
+  }
   ctx.strokeStyle='rgba(255,255,255,.16)'; ctx.lineWidth=1;
   ctx.strokeRect(info.ox+.5,info.oy+.5,dw-1,dh-1);
   if(App.settings.showGuides){
@@ -19606,7 +20080,7 @@ const mtlState={
   drag:null,
   pinching:false, pinch:null, pinchRaf:0, pinchTargetZ:null,
   collapsed:false, userH:null, h:0, gridOwned:false,
-  sheetMode:null, thumbRaf:0,
+  sheetMode:null, thumbRaf:0, thumbQueue:null,
   framePanelOpen:false, framePanelH:0
 };
 let lxRefresh=null;
@@ -19759,7 +20233,7 @@ function mtlSyncWindow(force){
   mtlState.winKey=key;
   const cellsBox=mtlEl('mtlCells'), ruler=mtlEl('mtlRuler');
   if(!cellsBox||!ruler) return;
-  cellsBox.innerHTML=''; ruler.innerHTML=''; mtlState.cellMap.clear();
+  cellsBox.innerHTML=''; ruler.innerHTML=''; mtlState.cellMap.clear(); mtlState.thumbQueue=null;
   const fps=Math.max(1,p.fps||24);
   const fsSel=App.frameSel, selOn=!!fsSel&&fsSel.a!==fsSel.b;
   for(let f=first;f<=last;f++){
@@ -19801,7 +20275,8 @@ function mtlSyncWindow(force){
       const tw=LOW_MEMORY_DEVICE?84:104;
       cv.width=tw; cv.height=Math.max(44,Math.round(tw*(p.height/p.width)));
       cell.appendChild(cv);
-      try{ drawCellThumb(cell, layer, f, false); }catch(_){}
+      // Thumbnails are painted by the time-sliced mtlScheduleThumbs() pass below so
+      // rebuilding the strip can never block input with dozens of full-frame blits.
     }
     const num=document.createElement('span');
     num.className='cell-num'; num.textContent=String(f+1);
@@ -19814,6 +20289,7 @@ function mtlSyncWindow(force){
     if(hasDraw) lastInk=f;
   }
   mtlSyncRange();
+  mtlScheduleThumbs();
 }
 function mtlScheduleThumbs(){
   if(isDesktopLayout()||mtlState.thumbRaf) return;
@@ -19821,11 +20297,25 @@ function mtlScheduleThumbs(){
     mtlState.thumbRaf=0;
     if(!App.p||isDesktopLayout()) return;
     const layer=activeLayer(); if(!layer) return;
-    for(const [f,cell] of mtlState.cellMap){
-      if(!cell.isConnected) continue;
-      const cv=cell.querySelector('canvas'); if(!cv) continue;
-      try{ drawCellThumb(cell, layer, f, true); }catch(_){}
+    let q=mtlState.thumbQueue;
+    if(!q || q.layer!==layer || q.stamp!==(App._tlStamp||0) || q.size!==mtlState.cellMap.size){
+      q=mtlState.thumbQueue={layer, stamp:(App._tlStamp||0), size:mtlState.cellMap.size, list:[...mtlState.cellMap.keys()], i:0};
     }
+    const start=performance.now();
+    let painted=0;
+    while(q.i<q.list.length){
+      const f=q.list[q.i++];
+      const cell=mtlState.cellMap.get(f);
+      if(cell && cell.isConnected){
+        const cv=cell.querySelector('canvas');
+        if(cv){ try{ drawCellThumb(cell, layer, f, true); painted++; }catch(_){ } }
+      }
+      // Time-slice the strip refresh: a rebuilt 15+ frame window used to paint every
+      // thumbnail in one frame and stalled taps right after adding a frame.
+      if((performance.now()-start>6 && painted>=2) || painted>=8) break;
+    }
+    if(q.i<q.list.length) mtlScheduleThumbs();
+    else mtlState.thumbQueue=null;
   });
 }
 function renderMobileAudioLane(){ if(lxRefresh) lxRefresh(); }
@@ -19837,7 +20327,10 @@ function renderMobileTimeline(){
   updateMobileBar();
   if(!mtlLayout()) return;
   mtlCenterFrame(App.frame,false);
-  mtlSyncWindow(true);
+  // Rebuild only when the visible window/layer/frame count actually changed; plain
+  // refreshes (tool switch, undo, save state) update classes and let the budgeted
+  // thumbnail pass repaint changed cells instead of rebuilding every cell + thumbnail.
+  mtlSyncWindow(false);
   mtlSyncRange();
   syncMobileSelection(true);
   mtlScheduleThumbs();
